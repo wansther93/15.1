@@ -763,13 +763,69 @@ function readPreviousV4CacheItems(): AnimeNewsItem[] {
   return [];
 }
 
+const SERVER_NEWS_TIMEOUT_MS = 9000;
+
+async function fetchNewsFromServer(forceRefresh: boolean): Promise<{
+  items: AnimeNewsItem[];
+  missingSources: AnimeNewsItem['source'][];
+} | null> {
+  if (typeof window === 'undefined') return null;
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), SERVER_NEWS_TIMEOUT_MS);
+  try {
+    const endpoint = forceRefresh ? '/api/news?force=1' : '/api/news';
+    const res = await fetch(endpoint, {
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+
+    const json = await res.json();
+    if (!Array.isArray(json?.items) || json.items.length === 0) return null;
+
+    const sanitizedItems: AnimeNewsItem[] = json.items
+      .filter((item: any) => item && typeof item.title === 'string' && typeof item.source === 'string')
+      .map((item: any) => ({
+        id: String(item.id || `srv_${Math.random().toString(36).slice(2, 9)}`),
+        title: String(item.title),
+        titlePt: typeof item.titlePt === 'string' ? item.titlePt : String(item.title),
+        excerpt: typeof item.excerpt === 'string' ? item.excerpt : '',
+        excerptPt: typeof item.excerptPt === 'string' ? item.excerptPt : String(item.excerpt || ''),
+        url: typeof item.url === 'string' && /^https?:\/\//i.test(item.url) ? item.url : '#',
+        imageUrl: sanitizeImageUrl(typeof item.imageUrl === 'string' ? item.imageUrl : undefined),
+        date: safeIsoDate(typeof item.date === 'string' ? item.date : undefined),
+        formattedDate: formatNewsDate(typeof item.date === 'string' ? item.date : new Date().toISOString()),
+        authorName: typeof item.authorName === 'string' ? item.authorName : `Redação ${item.source}`,
+        category: typeof item.category === 'string' ? item.category : 'Geral',
+        source: item.source as AnimeNewsItem['source'],
+      }));
+
+    if (sanitizedItems.length === 0) return null;
+
+    const missingSources: AnimeNewsItem['source'][] = Array.isArray(json.missingSources)
+      ? json.missingSources.filter((s: unknown): s is AnimeNewsItem['source'] => typeof s === 'string')
+      : [];
+
+    return { items: sanitizedItems, missingSources };
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
 /**
- * Busca de Notícias com Multi-Provedores em Português e Global (OtakuPT, AnimeUnited, ANMTV, JBox, ANN, MAL News)
- * Proxies em paralelo com timeout tolerante, até 25 itens por portal e retenção segura por portal sob cache v4.
+ * Busca de Notícias à Prova de Falhas:
+ * - Plano A: Servidor próprio (/api/news — Express no AI Studio e função serverless na Vercel)
+ * - Plano B: Corrida paralela de proxies públicos (completa portais ausentes ou assume se o servidor falhar)
  */
-export async function getAggregatedAnimeNews(userAnimes: Anime[] = []): Promise<AnimeNewsItem[]> {
+export async function getAggregatedAnimeNews(
+  userAnimes: Anime[] = [],
+  forceRefresh = false
+): Promise<AnimeNewsItem[]> {
   const now = Date.now();
-  if (newsCache && now - newsCache.timestamp < CACHE_TTL && newsCache.data.length > 0) {
+  if (!forceRefresh && newsCache && now - newsCache.timestamp < CACHE_TTL && newsCache.data.length > 0) {
     return tagUserAnimesInNews(newsCache.data, userAnimes);
   }
 
@@ -777,34 +833,65 @@ export async function getAggregatedAnimeNews(userAnimes: Anime[] = []): Promise<
 
   const sourceEntries: Array<{
     source: AnimeNewsItem['source'];
-    promise: Promise<AnimeNewsItem[]>;
+    fetchFn: () => Promise<AnimeNewsItem[]>;
   }> = [
-    { source: 'OtakuPT', promise: fetchRssFeed('https://www.otakupt.com/feed/', 'OtakuPT') },
-    { source: 'AnimeUnited', promise: fetchRssFeed('https://www.animeunited.com.br/feed/', 'AnimeUnited') },
-    { source: 'ANMTV', promise: fetchRssFeed('https://anmtv.com.br/feed/', 'ANMTV') },
-    { source: 'JBox', promise: fetchRssFeed('https://www.jbox.com.br/feed/', 'JBox') },
+    { source: 'OtakuPT', fetchFn: () => fetchRssFeed('https://www.otakupt.com/feed/', 'OtakuPT') },
+    { source: 'AnimeUnited', fetchFn: () => fetchRssFeed('https://www.animeunited.com.br/feed/', 'AnimeUnited') },
+    { source: 'ANMTV', fetchFn: () => fetchRssFeed('https://anmtv.com.br/feed/', 'ANMTV') },
+    { source: 'JBox', fetchFn: () => fetchRssFeed('https://www.jbox.com.br/feed/', 'JBox') },
     {
       source: 'AnimeNewsNetwork',
-      promise: fetchRssFeed('https://www.animenewsnetwork.com/all/rss.xml?ann-edition=w', 'AnimeNewsNetwork'),
+      fetchFn: () =>
+        fetchRssFeed('https://www.animenewsnetwork.com/all/rss.xml?ann-edition=w', 'AnimeNewsNetwork'),
     },
-    { source: 'MyAnimeList', promise: fetchJikanNews() },
+    { source: 'MyAnimeList', fetchFn: () => fetchJikanNews() },
   ];
 
-  const results = await Promise.allSettled(sourceEntries.map((entry) => entry.promise));
   const allItems: AnimeNewsItem[] = [];
 
-  results.forEach((res, idx) => {
-    const sourceName = sourceEntries[idx].source;
-    if (res.status === 'fulfilled' && Array.isArray(res.value) && res.value.length > 0) {
-      allItems.push(...res.value);
-    } else if (previousV4Items.length > 0) {
-      // Rede de segurança: preserva notícias reais desse portal já validadas no cache v4 caso ele oscile
-      const retained = previousV4Items.filter((item) => item.source === sourceName);
-      if (retained.length > 0) {
-        allItems.push(...retained);
-      }
+  // Plano A: tenta servidor próprio (/api/news)
+  const serverResult = await fetchNewsFromServer(forceRefresh);
+
+  if (serverResult && serverResult.items.length > 0) {
+    allItems.push(...serverResult.items);
+
+    const presentSources = new Set(serverResult.items.map((item) => item.source));
+    const sourcesToBackfill = sourceEntries.filter(
+      (entry) =>
+        serverResult.missingSources.includes(entry.source) || !presentSources.has(entry.source)
+    );
+
+    // Plano B seletivo: só aciona proxies paralelos para portais que faltaram ou se o total estiver baixo
+    if (sourcesToBackfill.length > 0 && serverResult.items.length < MAX_NEWS_FEED_ITEMS) {
+      const backfillResults = await Promise.allSettled(sourcesToBackfill.map((entry) => entry.fetchFn()));
+      backfillResults.forEach((res, idx) => {
+        const sourceName = sourcesToBackfill[idx].source;
+        if (res.status === 'fulfilled' && Array.isArray(res.value) && res.value.length > 0) {
+          allItems.push(...res.value);
+        } else if (previousV4Items.length > 0) {
+          const retained = previousV4Items.filter((item) => item.source === sourceName);
+          if (retained.length > 0) {
+            allItems.push(...retained);
+          }
+        }
+      });
     }
-  });
+  } else {
+    // Plano B completo: se /api/news não responder, assume a corrida paralela de proxies em todos os portais
+    const results = await Promise.allSettled(sourceEntries.map((entry) => entry.fetchFn()));
+
+    results.forEach((res, idx) => {
+      const sourceName = sourceEntries[idx].source;
+      if (res.status === 'fulfilled' && Array.isArray(res.value) && res.value.length > 0) {
+        allItems.push(...res.value);
+      } else if (previousV4Items.length > 0) {
+        const retained = previousV4Items.filter((item) => item.source === sourceName);
+        if (retained.length > 0) {
+          allItems.push(...retained);
+        }
+      }
+    });
+  }
 
   // Filtro estrito para garantir que não haja notícias puramente de games
   const strictlyAnimeItems = allItems.filter((item) => isStrictlyAnimeNews(item.title, item.excerpt));
@@ -881,7 +968,7 @@ export async function getAllAnimeNewsWithUserTags(userAnimes: Anime[] = [], forc
   if (forceRefresh) {
     newsCache = null;
   }
-  return getAggregatedAnimeNews(userAnimes);
+  return getAggregatedAnimeNews(userAnimes, forceRefresh);
 }
 
 
