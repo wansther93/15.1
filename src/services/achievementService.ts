@@ -856,7 +856,8 @@ export const ACHIEVEMENTS_DEF: {
 
 export function calculateUserAchievements(
   animes: Anime[],
-  targetEmail?: string | null
+  targetEmail?: string | null,
+  targetIsDeveloperAdmin?: boolean
 ): {
   achievements: Achievement[];
   totalUnlocked: number;
@@ -874,7 +875,9 @@ export function calculateUserAchievements(
 } {
   // Verificação estrita se o usuário atual ou alvo é o Administrador Mestre do sistema
   const effectiveEmail = targetEmail || auth?.currentUser?.email;
-  const isDevAdmin = Boolean(effectiveEmail && isDeveloperEmail(effectiveEmail));
+  const isDevAdmin = Boolean(
+    targetIsDeveloperAdmin || (targetEmail ? isDeveloperEmail(targetEmail) : (effectiveEmail && isDeveloperEmail(effectiveEmail)))
+  );
 
   // Cálculo preciso de episódios
   const totalEpisodesWatched = animes.reduce((acc, a) => acc + getAnimeWatchedEpisodes(a), 0);

@@ -123,7 +123,7 @@
     },
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Configurações e personalização visual do perfil do usuário e compartilhamento público",
+      "description": "Configurações e personalização visual do perfil público do usuário (sem e-mail exposto)",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
@@ -131,7 +131,29 @@
         "customBannerUrl": { "type": "string" },
         "isPublicList": { "type": "boolean" },
         "publicUsername": { "type": "string" },
+        "publicUsernameLower": { "type": "string" },
         "publicBio": { "type": "string" },
+        "honoraryTitle": { "type": "string" },
+        "isDeveloperAdmin": { "type": "boolean" },
+        "usernameLastChangedAt": { "type": "string" },
+        "featuredBadges": { "type": "array" },
+        "favoriteAnimeIds": { "type": "array" },
+        "following": { "type": "array" },
+        "followersCount": { "type": "number" },
+        "cardTheme": { "type": "string" },
+        "archetype": { "type": "string" },
+        "honorPillars": { "type": "array" },
+        "quote": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["userId"]
+    },
+    "Username": {
+      "title": "Username",
+      "description": "Reserva única de nickname normalizado apontando para o UID titular",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
         "updatedAt": { "type": "string" }
       },
       "required": ["userId"]
@@ -193,7 +215,11 @@
     },
     "/user_profiles/{userId}": {
       "schema": "UserProfile",
-      "description": "Preferências e personalização de avatar/banner do usuário"
+      "description": "Perfis públicos de usuários (sem e-mail)"
+    },
+    "/usernames/{nick}": {
+      "schema": "Username",
+      "description": "Índice atômico de unicidade de nicknames públicos"
     },
     "/anime_reviews/{reviewId}": {
       "schema": "AnimeReview",

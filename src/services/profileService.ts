@@ -1,4 +1,16 @@
-import { doc, getDoc, setDoc, collection, getDocs, query, limit } from 'firebase/firestore';
+import {
+  doc,
+  getDoc,
+  setDoc,
+  collection,
+  getDocs,
+  query,
+  limit,
+  where,
+  orderBy,
+  writeBatch,
+  deleteField,
+} from 'firebase/firestore';
 import { auth, db } from '../lib/firebase';
 import { handleFirestoreError, OperationType } from '../lib/firestoreErrors';
 import { compressBase64Image } from '../lib/imageUtils';
@@ -27,9 +39,10 @@ export interface UserProfile {
   customBannerUrl?: string;
   isPublicList?: boolean;
   publicUsername?: string;
+  publicUsernameLower?: string;
   publicBio?: string;
   honoraryTitle?: string; // Título honorário personalizado
-  email?: string;
+  email?: string; // Usado apenas em memória para a sessão autenticada (nunca salvo em user_profiles públicos)
   isDeveloperAdmin?: boolean;
   usernameLastChangedAt?: string;
   featuredBadges?: string[]; // IDs das insígnias equipadas no perfil
@@ -134,7 +147,9 @@ export const normalizeUsername = (username: string): string => {
 };
 
 /**
- * Verifica se um Nickname (publicUsername) está disponível para uso
+ * Verifica se um Nickname (publicUsername) está disponível para uso.
+ * Usa reserva pontual usernames/{nick} (1 leitura) + fallback indexado para perfis legados.
+ * Em caso de falha de rede/servidor, BLOQUEIA em vez de liberar indevidamente.
  */
 export const checkUsernameAvailability = async (
   desiredUsername: string,
@@ -147,8 +162,8 @@ export const checkUsernameAvailability = async (
   }
 
   const effectiveEmail = (
-    currentUserEmail || 
-    auth.currentUser?.email || 
+    currentUserEmail ||
+    auth.currentUser?.email ||
     ''
   ).trim().toLowerCase();
 
@@ -166,32 +181,32 @@ export const checkUsernameAvailability = async (
   }
 
   try {
-    const colRef = collection(db, 'user_profiles');
-    const snapshot = await getDocs(query(colRef, limit(200)));
-    let isTaken = false;
+    // 1. Consulta direta no índice atômico usernames/{clean}
+    const usernameRef = doc(db, 'usernames', clean);
+    const usernameSnap = await getDoc(usernameRef);
+    if (usernameSnap.exists()) {
+      const ownerId = (usernameSnap.data() as { userId?: string }).userId;
+      if (ownerId && ownerId !== currentUserId) {
+        return {
+          available: false,
+          error: `O Nick "@${clean}" já está em uso por outro usuário. Por favor, escolha outro.`
+        };
+      }
+      return { available: true };
+    }
 
-    snapshot.forEach((docSnap) => {
+    // 2. Fallback indexado para perfis antigos ainda sem documento em usernames/
+    const colRef = collection(db, 'user_profiles');
+    const legacySnap = await getDocs(
+      query(colRef, where('publicUsernameLower', '==', clean), limit(5))
+    );
+
+    let isTaken = false;
+    legacySnap.forEach((docSnap) => {
       if (isTaken) return;
       const data = docSnap.data() as UserProfile;
       const ownerId = data.userId || docSnap.id;
-
-      // Se for o próprio usuário pelo UID, não conta como conflito
-      if (ownerId === currentUserId) return;
-
-      const docEmail = (data.email || '').trim().toLowerCase();
-
-      // Se o documento no Firestore tiver o mesmo e-mail do usuário atual, é a mesma pessoa
-      if (effectiveEmail && docEmail && docEmail === effectiveEmail) {
-        return;
-      }
-
-      // Se o usuário for o desenvolvedor oficial e pertencer ao e-mail oficial
-      if (isDevUser && isDeveloperEmail(docEmail)) {
-        return;
-      }
-
-      const existingClean = normalizeUsername(data.publicUsername || '');
-      if (existingClean === clean) {
+      if (ownerId !== currentUserId) {
         isTaken = true;
       }
     });
@@ -206,7 +221,10 @@ export const checkUsernameAvailability = async (
     return { available: true };
   } catch (error) {
     console.error('Erro ao verificar disponibilidade de nick:', error);
-    return { available: true };
+    return {
+      available: false,
+      error: 'Não foi possível verificar a disponibilidade do Nick agora. Verifique sua conexão e tente novamente.'
+    };
   }
 };
 
@@ -216,30 +234,41 @@ export const checkUsernameAvailability = async (
 export const getUserProfile = async (userId: string): Promise<UserProfile | null> => {
   if (!userId) return null;
 
-  // Sanitizador interno para garantir regras estritas
-  const sanitizeProfile = (prof: UserProfile): { profile: UserProfile; wasModified: boolean } => {
+  // Sanitizador interno para garantir regras estritas e nunca persistir email em perfis públicos
+  const sanitizeProfile = (prof: UserProfile): { profile: UserProfile; wasModified: boolean; hadLegacyEmail: boolean } => {
     let wasModified = false;
-    const cloned = { ...prof };
-    const email = (cloned.email || '').trim().toLowerCase();
-    const isDev = isDeveloperEmail(email);
+    const hadLegacyEmail = Boolean(prof.email);
+    const cloned: UserProfile = { ...prof };
+    delete cloned.email;
 
-    if (isDev) {
-      if (!cloned.isDeveloperAdmin) {
+    const isOwnerSession = auth.currentUser?.uid === userId;
+    const ownerEmail = isOwnerSession ? (auth.currentUser?.email || '').trim().toLowerCase() : '';
+    const isDev = isOwnerSession ? isDeveloperEmail(ownerEmail) : Boolean(cloned.isDeveloperAdmin);
+
+    if (isOwnerSession) {
+      if (isDev && !cloned.isDeveloperAdmin) {
         cloned.isDeveloperAdmin = true;
         wasModified = true;
-      }
-    } else {
-      if (cloned.isDeveloperAdmin) {
+      } else if (!isDev && cloned.isDeveloperAdmin) {
         cloned.isDeveloperAdmin = false;
         wasModified = true;
       }
-      const nick = normalizeUsername(cloned.publicUsername || '');
-      if (nick === 'lanskyy' || nick === 'lansky') {
-        cloned.publicUsername = email ? email.split('@')[0] : 'usuario';
-        wasModified = true;
+      if (!isDev) {
+        const nick = normalizeUsername(cloned.publicUsername || '');
+        if (nick === 'lanskyy' || nick === 'lansky') {
+          cloned.publicUsername = ownerEmail ? ownerEmail.split('@')[0] : 'usuario';
+          wasModified = true;
+        }
       }
     }
-    return { profile: cloned, wasModified };
+
+    const expectedLower = normalizeUsername(cloned.publicUsername || '');
+    if (expectedLower && cloned.publicUsernameLower !== expectedLower) {
+      cloned.publicUsernameLower = expectedLower;
+      wasModified = true;
+    }
+
+    return { profile: cloned, wasModified, hadLegacyEmail };
   };
 
   // Tentar carregar do localStorage primeiro para exibição ultra rápida
@@ -262,14 +291,40 @@ export const getUserProfile = async (userId: string): Promise<UserProfile | null
     if (docSnap.exists()) {
       const data = docSnap.data() as UserProfile;
       const merged: UserProfile = { ...data, userId };
-      const { profile: sanitized, wasModified } = sanitizeProfile(merged);
+      const { profile: sanitized, wasModified, hadLegacyEmail } = sanitizeProfile(merged);
 
-      if (wasModified && auth.currentUser?.uid === userId) {
+      // Se for o próprio titular e o documento antigo ainda tinha email público ou não tinha índice de nick, sincroniza uma vez
+      if (auth.currentUser?.uid === userId && (wasModified || hadLegacyEmail)) {
         try {
-          const { setDoc } = await import('firebase/firestore');
-          await setDoc(docRef, sanitized, { merge: true });
+          const syncPayload: Record<string, any> = {
+            userId,
+            publicUsernameLower: sanitized.publicUsernameLower || '',
+            isDeveloperAdmin: Boolean(sanitized.isDeveloperAdmin),
+            updatedAt: new Date().toISOString(),
+          };
+          if (hadLegacyEmail) {
+            syncPayload.email = deleteField();
+          }
+          if (sanitized.publicUsername) {
+            syncPayload.publicUsername = sanitized.publicUsername;
+          }
+          const batch = writeBatch(db);
+          batch.set(docRef, syncPayload, { merge: true });
+          const cleanNick = normalizeUsername(sanitized.publicUsername || '');
+          if (cleanNick && cleanNick.length >= 2) {
+            const isReservedNick = cleanNick === 'lanskyy' || cleanNick === 'lansky';
+            const isDevOwner = isDeveloperEmail(auth.currentUser?.email);
+            if (!isReservedNick || isDevOwner) {
+              const nickRef = doc(db, 'usernames', cleanNick);
+              const existingNick = await getDoc(nickRef).catch(() => null);
+              if (!existingNick || !existingNick.exists() || existingNick.data()?.userId === userId) {
+                batch.set(nickRef, { userId, updatedAt: new Date().toISOString() });
+              }
+            }
+          }
+          await batch.commit();
         } catch (e) {
-          console.warn('Aviso ao sincronizar ajuste de conta no Firestore:', e);
+          console.warn('Aviso ao sincronizar índice/privacidade do perfil no Firestore:', e);
         }
       }
 
@@ -304,12 +359,12 @@ export const getUserProfile = async (userId: string): Promise<UserProfile | null
 };
 
 /**
- * Busca o perfil de um usuário pelo Nickname ou UserId como chave primária
+ * Busca o perfil de um usuário pelo Nickname ou UserId usando consultas diretas e indexadas
  */
 export const getUserProfileByUsername = async (username: string): Promise<UserProfile | null> => {
   if (!username) return null;
   const raw = username.trim();
-  
+
   // 1. Tenta buscar diretamente pelo ID único do usuário primeiro (chave primária definitiva)
   try {
     const directProfile = await getUserProfile(raw);
@@ -318,44 +373,52 @@ export const getUserProfileByUsername = async (username: string): Promise<UserPr
     // Continua para busca por nick
   }
 
-  const clean = raw.toLowerCase().replace(/^@/, '');
-  const slugWithoutPerfil = clean.startsWith('perfil') ? clean.replace(/^perfil[-_]?/, '') : clean;
+  const clean = normalizeUsername(raw);
+  const slugWithoutPerfil = clean.startsWith('perfil') ? normalizeUsername(clean.replace(/^perfil[-_]?/, '')) : clean;
+  const candidateNicks = Array.from(new Set([clean, slugWithoutPerfil].filter((n) => n.length >= 2)));
 
   try {
+    // 2. Consulta direta no índice atômico usernames/{nick} (1 leitura)
+    for (const candidate of candidateNicks) {
+      const nickSnap = await getDoc(doc(db, 'usernames', candidate));
+      if (nickSnap.exists()) {
+        const ownerId = (nickSnap.data() as { userId?: string }).userId;
+        if (ownerId) {
+          const resolved = await getUserProfile(ownerId);
+          if (resolved) return resolved;
+        }
+      }
+    }
+
+    // 3. Fallback indexado por publicUsernameLower (para perfis antigos ainda não migrados)
     const colRef = collection(db, 'user_profiles');
-    const snapshot = await getDocs(query(colRef, limit(150)));
     const matchingProfiles: UserProfile[] = [];
 
-    snapshot.forEach((docSnap) => {
-      const data = docSnap.data() as UserProfile;
-      const u = (data.publicUsername || '').trim().toLowerCase().replace(/^@/, '');
-      const uid = (data.userId || docSnap.id).toLowerCase();
-
-      // Comparações de tolerância (exato, sem @, sem prefixo perfil, ou apenas alfanumérico)
-      if (
-        uid === clean ||
-        u === clean ||
-        u === slugWithoutPerfil ||
-        u.replace(/[^a-z0-9]/g, '') === clean.replace(/[^a-z0-9]/g, '') ||
-        u.replace(/[^a-z0-9]/g, '') === slugWithoutPerfil.replace(/[^a-z0-9]/g, '')
-      ) {
-        matchingProfiles.push({ ...data, userId: data.userId || docSnap.id });
-      }
-    });
+    for (const candidate of candidateNicks) {
+      const snapshot = await getDocs(
+        query(colRef, where('publicUsernameLower', '==', candidate), limit(5))
+      );
+      snapshot.forEach((docSnap) => {
+        const data = docSnap.data() as UserProfile;
+        const uid = data.userId || docSnap.id;
+        if (!matchingProfiles.some((p) => p.userId === uid)) {
+          const cleanCopy: UserProfile = { ...data, userId: uid };
+          delete cleanCopy.email;
+          matchingProfiles.push(cleanCopy);
+        }
+      });
+    }
 
     if (matchingProfiles.length === 0) return null;
 
-    // Desempate inteligente:
-    // 1. Perfil do usuário atualmente autenticado
-    // 2. Perfil de administrador mestre do sistema
-    // 3. Perfil atualizado mais recentemente
+    // Desempate: usuário autenticado -> admin -> atualizado mais recentemente
     const currentUid = auth.currentUser?.uid;
     matchingProfiles.sort((a, b) => {
       if (currentUid && a.userId === currentUid) return -1;
       if (currentUid && b.userId === currentUid) return 1;
 
-      const aIsDev = isDeveloperEmail(a.email);
-      const bIsDev = isDeveloperEmail(b.email);
+      const aIsDev = Boolean(a.isDeveloperAdmin);
+      const bIsDev = Boolean(b.isDeveloperAdmin);
       if (aIsDev && !bIsDev) return -1;
       if (!aIsDev && bIsDev) return 1;
 
@@ -372,50 +435,56 @@ export const getUserProfileByUsername = async (username: string): Promise<UserPr
 };
 
 /**
- * Busca múltiplos perfis que correspondam ou contenham o termo pesquisado (para desambiguação de nicks parecidos)
+ * Busca múltiplos perfis por prefixo indexado de @nick (sem varredura completa da coleção)
  */
-export const searchUserProfilesByQuery = async (queryText: string, currentUid?: string): Promise<UserProfile[]> => {
+export const searchUserProfilesByQuery = async (queryText: string, _currentUid?: string): Promise<UserProfile[]> => {
   if (!queryText || !queryText.trim()) return [];
-  const raw = queryText.trim();
-  const clean = raw.toLowerCase().replace(/^@/, '');
-  const cleanAlpha = clean.replace(/[^a-z0-9]/g, '');
+  const clean = normalizeUsername(queryText);
+  if (!clean) return [];
 
   try {
+    const matchingMap = new Map<string, UserProfile>();
+
+    // 1. Correspondência exata via índice usernames/{clean}
+    if (clean.length >= 2) {
+      const nickSnap = await getDoc(doc(db, 'usernames', clean)).catch(() => null);
+      if (nickSnap?.exists()) {
+        const ownerId = (nickSnap.data() as { userId?: string }).userId;
+        if (ownerId) {
+          const exactProfile = await getUserProfile(ownerId);
+          if (exactProfile && exactProfile.isPublicList !== false && exactProfile.publicUsername) {
+            matchingMap.set(exactProfile.userId, exactProfile);
+          }
+        }
+      }
+    }
+
+    // 2. Busca por prefixo indexado em publicUsernameLower
     const colRef = collection(db, 'user_profiles');
-    const snapshot = await getDocs(query(colRef, limit(150)));
-    const matching: UserProfile[] = [];
+    const prefixSnap = await getDocs(
+      query(
+        colRef,
+        where('publicUsernameLower', '>=', clean),
+        where('publicUsernameLower', '<=', `${clean}\uf8ff`),
+        limit(20)
+      )
+    );
 
-    snapshot.forEach((docSnap) => {
+    prefixSnap.forEach((docSnap) => {
       const data = docSnap.data() as UserProfile;
-      const uid = (data.userId || docSnap.id).toLowerCase();
-      const u = (data.publicUsername || '').trim().toLowerCase().replace(/^@/, '');
-      const uAlpha = u.replace(/[^a-z0-9]/g, '');
-      const title = (data.honoraryTitle || '').toLowerCase();
-
-      // Ignora perfis privados sem nickname
+      const uid = data.userId || docSnap.id;
       if (data.isPublicList === false) return;
       if (!data.publicUsername) return;
-
-      // Correspondência flexível por substring ou igualdade
-      const isMatch =
-        uid === clean ||
-        u === clean ||
-        u.includes(clean) ||
-        (cleanAlpha.length >= 2 && uAlpha.includes(cleanAlpha)) ||
-        title.includes(clean);
-
-      if (isMatch) {
-        matching.push({ ...data, userId: data.userId || docSnap.id });
-      }
+      const cleanCopy: UserProfile = { ...data, userId: uid };
+      delete cleanCopy.email;
+      matchingMap.set(uid, cleanCopy);
     });
 
-    // Ordenação inteligente:
-    // 1. Matches exatos primeiro
-    // 2. Perfis que começam com a palavra pesquisada
-    // 3. Atualizados recentemente
+    const matching = Array.from(matchingMap.values());
+
     matching.sort((a, b) => {
-      const uA = (a.publicUsername || '').toLowerCase().replace(/^@/, '');
-      const uB = (b.publicUsername || '').toLowerCase().replace(/^@/, '');
+      const uA = normalizeUsername(a.publicUsername || '');
+      const uB = normalizeUsername(b.publicUsername || '');
 
       const exactA = uA === clean;
       const exactB = uB === clean;
@@ -504,15 +573,18 @@ export const saveUserProfile = async (
     finalPublicUsername = userEmail ? userEmail.split('@')[0] : 'usuario';
   }
 
+  const previousNickClean = normalizeUsername(existing?.publicUsername || '');
+  const finalNickClean = normalizeUsername(finalPublicUsername);
+
   const updated: UserProfile = {
     userId,
     customAvatarUrl: profileData.customAvatarUrl !== undefined ? profileData.customAvatarUrl : (existing?.customAvatarUrl || ''),
     customBannerUrl: profileData.customBannerUrl !== undefined ? profileData.customBannerUrl : (existing?.customBannerUrl || ''),
     isPublicList: profileData.isPublicList !== undefined ? profileData.isPublicList : (existing?.isPublicList ?? true),
     publicUsername: finalPublicUsername,
+    publicUsernameLower: finalNickClean,
     publicBio: profileData.publicBio !== undefined ? profileData.publicBio : (existing?.publicBio || ''),
     honoraryTitle: profileData.honoraryTitle !== undefined ? profileData.honoraryTitle : (existing?.honoraryTitle || ''),
-    email: userEmail || '',
     isDeveloperAdmin: isDevAdmin,
     usernameLastChangedAt: nextUsernameLastChangedAt || '',
     featuredBadges: profileData.featuredBadges !== undefined ? profileData.featuredBadges : (existing?.featuredBadges || []),
@@ -543,16 +615,17 @@ export const saveUserProfile = async (
     }
   }
 
-  // Salva no cache local imediatamente com as imagens já otimizadas
+  // Salva no cache local imediatamente (sem expor email)
   localStorage.setItem(`${LOCAL_STORAGE_KEY_PREFIX}${userId}`, JSON.stringify(updated));
 
-  // Sanitiza payload para o Firestore (evita erros com valores undefined)
+  // Sanitiza payload para o Firestore: NUNCA grava email no perfil público e remove cópia legada se existir
   const firestorePayload: Record<string, any> = {
     userId,
     customAvatarUrl: updated.customAvatarUrl || '',
     customBannerUrl: updated.customBannerUrl || '',
     isPublicList: updated.isPublicList ?? true,
     publicUsername: updated.publicUsername || '',
+    publicUsernameLower: finalNickClean,
     publicBio: updated.publicBio || '',
     honoraryTitle: updated.honoraryTitle || '',
     isDeveloperAdmin: isDevAdmin,
@@ -564,17 +637,15 @@ export const saveUserProfile = async (
     archetype: updated.archetype || 'noble_heart',
     honorPillars: updated.honorPillars || [],
     quote: updated.quote || '',
+    email: deleteField(),
   };
 
-  if (updated.email) {
-    firestorePayload.email = updated.email;
-  }
   if (updated.usernameLastChangedAt) {
     firestorePayload.usernameLastChangedAt = updated.usernameLastChangedAt;
   }
 
   // Verificação de segurança de tamanho do documento (limite do Firestore = 1MB)
-  let payloadStr = JSON.stringify(firestorePayload);
+  let payloadStr = JSON.stringify({ ...firestorePayload, email: undefined });
   if (payloadStr.length > 700_000) {
     console.warn(`Tamanho de payload elevado (${payloadStr.length} bytes), aplicando compressão intensiva...`);
     if (firestorePayload.customBannerUrl?.startsWith('data:image/')) {
@@ -591,7 +662,27 @@ export const saveUserProfile = async (
   const path = `user_profiles/${userId}`;
   try {
     const docRef = doc(db, 'user_profiles', userId);
-    await setDoc(docRef, firestorePayload, { merge: true });
+    const batch = writeBatch(db);
+    batch.set(docRef, firestorePayload, { merge: true });
+
+    // Reserva atômica de @nick e liberação do nick anterior na mesma operação
+    if (finalNickClean && finalNickClean.length >= 2) {
+      const isReservedNick = finalNickClean === 'lanskyy' || finalNickClean === 'lansky';
+      if (!isReservedNick || isDevAdmin) {
+        const newNickRef = doc(db, 'usernames', finalNickClean);
+        batch.set(newNickRef, { userId, updatedAt: updated.updatedAt });
+      }
+    }
+
+    if (previousNickClean && previousNickClean !== finalNickClean && previousNickClean.length >= 2) {
+      const oldNickRef = doc(db, 'usernames', previousNickClean);
+      const oldNickSnap = await getDoc(oldNickRef).catch(() => null);
+      if (oldNickSnap?.exists() && oldNickSnap.data()?.userId === userId) {
+        batch.delete(oldNickRef);
+      }
+    }
+
+    await batch.commit();
   } catch (error) {
     console.error('Erro ao persistir perfil no Firestore:', error);
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -656,34 +747,25 @@ export const unfollowUser = async (currentUserId: string, targetUserIdOrNick: st
 
 /**
  * Perfis em destaque da comunidade para descobrir e seguir
- * Exibe apenas usuários reais cadastrados no sistema (limitado de 5 a 10)
+ * Ordenados por atividade recente diretamente no Firestore (máximo 10 exibidos)
  */
 export const getCommunityPopularProfiles = async (currentUid?: string): Promise<UserProfile[]> => {
   try {
     if (db) {
       const colRef = collection(db, 'user_profiles');
-      // Busca perfis públicos reais cadastrados no Firestore
-      const snapshot = await getDocs(query(colRef, limit(20)));
+      const snapshot = await getDocs(query(colRef, orderBy('updatedAt', 'desc'), limit(25)));
       if (!snapshot.empty) {
         const liveProfiles: UserProfile[] = [];
         snapshot.forEach((d) => {
           const data = d.data() as UserProfile;
           const uid = data.userId || d.id;
-          // Ignora usuário logado para mostrar outros membros
           if (currentUid && uid === currentUid) return;
           if (data.isPublicList !== false && data.publicUsername) {
-            liveProfiles.push({ ...data, userId: uid });
+            const cleanCopy: UserProfile = { ...data, userId: uid };
+            delete cleanCopy.email;
+            liveProfiles.push(cleanCopy);
           }
         });
-
-        // Ordena por atividade mais recente ou maior número de animes/seguidores
-        liveProfiles.sort((a, b) => {
-          const timeA = a.updatedAt ? new Date(a.updatedAt).getTime() : 0;
-          const timeB = b.updatedAt ? new Date(b.updatedAt).getTime() : 0;
-          return timeB - timeA;
-        });
-
-        // Retorna no máximo 10 perfis reais
         return liveProfiles.slice(0, 10);
       }
     }
@@ -720,35 +802,30 @@ export const getFollowedUserProfiles = async (followingIdentifiers: string[]): P
 };
 
 /**
- * Busca os perfis que seguem o usuário especificado (Seguidores)
+ * Busca os perfis que seguem o usuário especificado via consulta indexada array-contains-any
  */
 export const getFollowerProfiles = async (targetUserId: string, targetUsername?: string): Promise<UserProfile[]> => {
   if (!targetUserId && !targetUsername) return [];
   const results: UserProfile[] = [];
-  const cleanNick = (targetUsername || '').trim().toLowerCase().replace(/^@/, '');
+  const cleanNick = normalizeUsername(targetUsername || '');
   const cleanUid = (targetUserId || '').trim().toLowerCase();
+  const identifiers = Array.from(new Set([cleanUid, cleanNick].filter(Boolean)));
+  if (identifiers.length === 0) return [];
 
   try {
     if (db) {
       const colRef = collection(db, 'user_profiles');
-      const snapshot = await getDocs(query(colRef, limit(50)));
+      const snapshot = await getDocs(
+        query(colRef, where('following', 'array-contains-any', identifiers), limit(50))
+      );
       if (!snapshot.empty) {
         snapshot.forEach((d) => {
           const data = d.data() as UserProfile;
           const uid = data.userId || d.id;
-          if (uid === targetUserId) return; // Não conta a si mesmo
-
-          const followingList = Array.isArray(data.following)
-            ? data.following.map((item) => String(item).trim().toLowerCase().replace(/^@/, ''))
-            : [];
-
-          const isFollowingMe =
-            (cleanUid && followingList.includes(cleanUid)) ||
-            (cleanNick && followingList.includes(cleanNick));
-
-          if (isFollowingMe) {
-            results.push({ ...data, userId: uid });
-          }
+          if (uid === targetUserId) return;
+          const cleanCopy: UserProfile = { ...data, userId: uid };
+          delete cleanCopy.email;
+          results.push(cleanCopy);
         });
       }
     }
@@ -760,15 +837,26 @@ export const getFollowerProfiles = async (targetUserId: string, targetUsername?:
 };
 
 /**
- * Remove permanentemente o perfil do usuário do Firestore e limpa o cache local
+ * Remove permanentemente o perfil do usuário e libera sua reserva de @nick
  */
 export const deleteUserProfile = async (userId: string): Promise<void> => {
+  const existing = await getUserProfile(userId).catch(() => null);
   localStorage.removeItem(`${LOCAL_STORAGE_KEY_PREFIX}${userId}`);
   const path = `user_profiles/${userId}`;
   try {
-    const docRef = doc(db, 'user_profiles', userId);
-    const { deleteDoc } = await import('firebase/firestore');
-    await deleteDoc(docRef);
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'user_profiles', userId));
+
+    const cleanNick = normalizeUsername(existing?.publicUsername || '');
+    if (cleanNick && cleanNick.length >= 2) {
+      const nickRef = doc(db, 'usernames', cleanNick);
+      const nickSnap = await getDoc(nickRef).catch(() => null);
+      if (nickSnap?.exists() && nickSnap.data()?.userId === userId) {
+        batch.delete(nickRef);
+      }
+    }
+
+    await batch.commit();
   } catch (error) {
     console.error('Erro ao excluir perfil do Firestore:', error);
     handleFirestoreError(error, OperationType.DELETE, path);

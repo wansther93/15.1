@@ -88,8 +88,8 @@ export const AvatarModal: React.FC<AvatarModalProps> = ({
 
   // Verificação de Desenvolvedor e Bloqueio de 30 dias exclusivo da conta oficial
   const isDeveloper = useMemo(() => {
-    return isDeveloperEmail(user?.email || userProfile?.email);
-  }, [user?.email, userProfile]);
+    return Boolean(userProfile?.isDeveloperAdmin) || isDeveloperEmail(user?.email);
+  }, [user?.email, userProfile?.isDeveloperAdmin]);
 
   const { isCooldownActive, nextAllowedDate, daysRemaining } = useMemo(() => {
     if (isDeveloper || !userProfile?.usernameLastChangedAt) {

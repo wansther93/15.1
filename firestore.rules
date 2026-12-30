@@ -63,6 +63,7 @@ service cloud.firestore {
         'customBannerUrl',
         'isPublicList',
         'publicUsername',
+        'publicUsernameLower',
         'publicBio',
         'honoraryTitle',
         'email',
@@ -84,13 +85,14 @@ service cloud.firestore {
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['userId']) &&
         data.userId is string && data.userId == userId &&
+        !('email' in data) &&
         isValidOptionalString(data, 'customAvatarUrl', 350000) &&
         isValidOptionalString(data, 'customBannerUrl', 550000) &&
         isValidOptionalBool(data, 'isPublicList') &&
         isValidOptionalString(data, 'publicUsername', 80) &&
+        isValidOptionalString(data, 'publicUsernameLower', 80) &&
         isValidOptionalString(data, 'publicBio', 1000) &&
         isValidOptionalString(data, 'honoraryTitle', 120) &&
-        isValidOptionalString(data, 'email', 254) &&
         isValidOptionalBool(data, 'isDeveloperAdmin') &&
         (!('isDeveloperAdmin' in data) || data.isDeveloperAdmin == false || isDevAdmin()) &&
         isValidOptionalString(data, 'usernameLastChangedAt', 64) &&
@@ -104,6 +106,38 @@ service cloud.firestore {
         isValidOptionalString(data, 'archetype', 64) &&
         isValidOptionalList(data, 'honorPillars', 20) &&
         isValidOptionalString(data, 'quote', 500);
+    }
+
+    function isValidUsernameDoc(data) {
+      return data.keys().hasAll(['userId']) &&
+        data.keys().hasOnly(['userId', 'updatedAt']) &&
+        data.userId is string && data.userId.size() > 0 && data.userId.size() <= 128 &&
+        isValidOptionalString(data, 'updatedAt', 64);
+    }
+
+    function isOnlyOwnLikeToggle(oldList, newList) {
+      return (
+        (!(request.auth.uid in oldList) &&
+          (request.auth.uid in newList) &&
+          newList.size() == oldList.size() + 1 &&
+          newList.hasAll(oldList)) ||
+        ((request.auth.uid in oldList) &&
+          !(request.auth.uid in newList) &&
+          newList.size() + 1 == oldList.size() &&
+          oldList.hasAll(newList))
+      );
+    }
+
+    function isValidReviewLikeUpdate(existingData, incomingData) {
+      return incomingData.diff(existingData).affectedKeys().hasOnly(['likesCount', 'likedBy']) &&
+        incomingData.likedBy is list &&
+        incomingData.likedBy.size() <= 1000 &&
+        incomingData.likesCount is number &&
+        incomingData.likesCount == incomingData.likedBy.size() &&
+        isOnlyOwnLikeToggle(
+          ('likedBy' in existingData && existingData.likedBy is list) ? existingData.likedBy : [],
+          incomingData.likedBy
+        );
     }
 
     function isValidAnime(data) {
@@ -221,6 +255,22 @@ service cloud.firestore {
         (request.auth.uid == userId || isDevAdmin());
     }
 
+    // Índice único de nicknames: leitura pontual por ID, escrita restrita ao dono do nick
+    match /usernames/{nick} {
+      allow get: if isValidId(nick);
+      allow list: if false;
+      allow create: if isValidId(nick) && isSignedIn() &&
+        isValidUsernameDoc(request.resource.data) &&
+        (request.resource.data.userId == request.auth.uid || isDevAdmin()) &&
+        (!(nick == 'lanskyy' || nick == 'lansky') || isDevAdmin());
+      allow update: if isValidId(nick) && isSignedIn() &&
+        isValidUsernameDoc(request.resource.data) &&
+        (resource.data.userId == request.auth.uid || isDevAdmin()) &&
+        (request.resource.data.userId == resource.data.userId || isDevAdmin());
+      allow delete: if isValidId(nick) && isSignedIn() &&
+        (resource.data.userId == request.auth.uid || isDevAdmin());
+    }
+
     // Coleção de avaliações e reviews comunitárias
     match /anime_reviews/{reviewId} {
       allow get: if isValidId(reviewId);
@@ -235,6 +285,7 @@ service cloud.firestore {
             isDocOwner(resource.data) &&
             request.resource.data.userId == resource.data.userId
           ) ||
+          isValidReviewLikeUpdate(resource.data, request.resource.data) ||
           isDevAdmin()
         );
       allow delete: if isValidId(reviewId) && isDocOwner(resource.data);

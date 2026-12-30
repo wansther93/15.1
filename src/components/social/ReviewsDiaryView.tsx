@@ -25,10 +25,18 @@ import {
 import type { Anime } from '../../types';
 import type { UserProfile } from '../../services/profileService';
 import {
+  Heart,
+  Loader2,
+} from 'lucide-react';
+import {
   CommunityReview,
   submitAnimeReview,
-  deleteCommunityReview
+  deleteCommunityReview,
+  toggleReviewLike,
+  translateReviewOnDemand,
+  getCachedReviewTranslation,
 } from '../../services/communityService';
+import { auth } from '../../lib/firebase';
 import { ARCHETYPES } from './socialThemes';
 
 interface ReviewsDiaryViewProps {
@@ -79,6 +87,68 @@ export const ReviewsDiaryView: React.FC<ReviewsDiaryViewProps> = ({
   const [hasSpoilers, setHasSpoilers] = useState(false);
   const [verdictType, setVerdictType] = useState<'recommend' | 'avoid'>('recommend');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [translatedContents, setTranslatedContents] = useState<Record<string, string>>({});
+  const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({});
+  const [reviewOverrides, setReviewOverrides] = useState<Record<string, { liked: boolean; likesCount: number }>>({});
+  const [likingIds, setLikingIds] = useState<Set<string>>(new Set());
+  const articleRefs = React.useRef<Record<string, HTMLElement | null>>({});
+
+  // Observa apenas cards visíveis para traduzir resenhas externas (AniList/MAL) aos poucos
+  React.useEffect(() => {
+    const externalReviews = reviews.filter((r) => r.source === 'anilist' || r.source === 'mal');
+    if (externalReviews.length === 0) return;
+
+    const triggerTranslate = (rev: CommunityReview) => {
+      if (translatedContents[rev.id] || translatingIds[rev.id]) return;
+      const cached = getCachedReviewTranslation(rev.id);
+      if (cached) {
+        setTranslatedContents((prev) => (prev[rev.id] ? prev : { ...prev, [rev.id]: cached }));
+        return;
+      }
+      setTranslatingIds((prev) => ({ ...prev, [rev.id]: true }));
+      translateReviewOnDemand(rev.id, rev.content)
+        .then((pt) => {
+          setTranslatedContents((prev) => ({ ...prev, [rev.id]: pt }));
+        })
+        .finally(() => {
+          setTranslatingIds((prev) => {
+            const next = { ...prev };
+            delete next[rev.id];
+            return next;
+          });
+        });
+    };
+
+    if (typeof IntersectionObserver === 'undefined') {
+      externalReviews.slice(0, 3).forEach(triggerTranslate);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const id = (entry.target as HTMLElement).dataset.reviewId;
+          const found = externalReviews.find((r) => r.id === id);
+          if (found) {
+            triggerTranslate(found);
+            observer.unobserve(entry.target);
+          }
+        });
+      },
+      { rootMargin: '120px' }
+    );
+
+    externalReviews.forEach((rev) => {
+      const el = articleRefs.current[rev.id];
+      if (el && !translatedContents[rev.id]) {
+        observer.observe(el);
+      }
+    });
+
+    return () => observer.disconnect();
+  }, [reviews, filterMode, searchQuery, translatedContents, translatingIds]);
 
   // Filtra as reviews
   const filteredReviews = useMemo(() => {
@@ -136,10 +206,58 @@ export const ReviewsDiaryView: React.FC<ReviewsDiaryViewProps> = ({
     }
   };
 
+  const handleToggleRealLike = async (review: CommunityReview) => {
+    if (review.source === 'anilist' || review.source === 'mal') return;
+    if (!auth.currentUser) {
+      setActionError('Faça login para curtir resenhas da comunidade.');
+      if (onRequireAuth) onRequireAuth('curtir resenha');
+      return;
+    }
+    if (likingIds.has(review.id)) return;
+
+    const uid = auth.currentUser.uid;
+    const prevOverride = reviewOverrides[review.id];
+    const currentLiked = prevOverride ? prevOverride.liked : Boolean(review.likedBy?.includes(uid));
+    const currentCount = prevOverride ? prevOverride.likesCount : (review.likesCount || 0);
+
+    setActionError(null);
+    setLikingIds((prev) => new Set(prev).add(review.id));
+    setReviewOverrides((prev) => ({
+      ...prev,
+      [review.id]: {
+        liked: !currentLiked,
+        likesCount: currentLiked ? Math.max(0, currentCount - 1) : currentCount + 1,
+      },
+    }));
+
+    try {
+      const res = await toggleReviewLike(review.id);
+      setReviewOverrides((prev) => ({
+        ...prev,
+        [review.id]: { liked: res.liked, likesCount: res.likesCount },
+      }));
+    } catch (err: any) {
+      setReviewOverrides((prev) => {
+        const next = { ...prev };
+        if (prevOverride) next[review.id] = prevOverride;
+        else delete next[review.id];
+        return next;
+      });
+      setActionError(err?.message || 'Não foi possível registrar sua curtida agora.');
+    } finally {
+      setLikingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(review.id);
+        return next;
+      });
+    }
+  };
+
   const handleSubmitReview = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedAnimeTitle || !fullReviewText.trim()) return;
 
+    setActionError(null);
     setIsSubmitting(true);
     try {
       const matched = myAnimes.find((a) => a.title === selectedAnimeTitle);
@@ -166,17 +284,22 @@ export const ReviewsDiaryView: React.FC<ReviewsDiaryViewProps> = ({
       setHasSpoilers(false);
       setIsWriteModalOpen(false);
       await onRefreshReviews();
-    } catch (err) {
+    } catch (err: any) {
       console.error('Erro ao enviar resenha:', err);
+      setActionError(err?.message || 'Não foi possível publicar sua resenha agora.');
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleDeleteReview = async (reviewId: string) => {
-    if (!confirm('Deseja realmente remover esta resenha?')) return;
-    await deleteCommunityReview(reviewId, currentUserId);
-    await onRefreshReviews();
+    setActionError(null);
+    try {
+      await deleteCommunityReview(reviewId, currentUserId);
+      await onRefreshReviews();
+    } catch (err: any) {
+      setActionError(err?.message || 'Não foi possível excluir a resenha agora.');
+    }
   };
 
   return (
@@ -244,6 +367,22 @@ export const ReviewsDiaryView: React.FC<ReviewsDiaryViewProps> = ({
         </div>
       </div>
 
+      {actionError && (
+        <div className="p-3.5 rounded-2xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActionError(null)}
+            className="text-rose-300 hover:text-white text-xs font-bold px-2 cursor-pointer"
+          >
+            Fechar
+          </button>
+        </div>
+      )}
+
       {/* LISTA DE RESENHAS DO DIÁRIO */}
       {filteredReviews.length === 0 ? (
         <div className="p-12 text-center rounded-3xl bg-slate-900/40 border border-slate-800/80 space-y-3">
@@ -272,18 +411,29 @@ export const ReviewsDiaryView: React.FC<ReviewsDiaryViewProps> = ({
             const isOwner = review.userId === currentUserId;
             const isSpoilerRevealed = revealedSpoilers.has(review.id);
             const userReaction = userReactions[review.id];
+            const isExternal = review.source === 'anilist' || review.source === 'mal';
+            const displayRawText = (isExternal && translatedContents[review.id]) ? translatedContents[review.id] : review.content;
+            const isTranslating = Boolean(isExternal && translatingIds[review.id]);
+            const uid = auth.currentUser?.uid;
+            const override = reviewOverrides[review.id];
+            const isRealLiked = override ? override.liked : Boolean(uid && review.likedBy?.includes(uid));
+            const realLikesCount = override ? override.likesCount : (review.likesCount || 0);
 
             // Extrai veredito em 1 frase se existir o padrão [VEREDITO: ...]
-            const verdictMatch = review.content.match(/\[VEREDITO:\s*(VALE A PENA|PASSE LONGE)\]\s*"([^"]+)"/);
+            const verdictMatch = displayRawText.match(/\[VEREDITO:\s*(VALE A PENA|PASSE LONGE)\]\s*"([^"]+)"/);
             const verdictPill = verdictMatch ? verdictMatch[1] : null;
             const verdictHeadline = verdictMatch ? verdictMatch[2] : null;
             const cleanContent = verdictMatch
-              ? review.content.replace(/\[VEREDITO:[^\]]+\]\s*"[^"]+"\s*\n*/, '')
-              : review.content;
+              ? displayRawText.replace(/\[VEREDITO:[^\]]+\]\s*"[^"]+"\s*\n*/, '')
+              : displayRawText;
 
             return (
               <article
                 key={review.id}
+                data-review-id={review.id}
+                ref={(el) => {
+                  articleRefs.current[review.id] = el;
+                }}
                 className="p-5 sm:p-6 rounded-3xl bg-slate-900/70 border border-slate-800/80 hover:border-slate-700/80 transition-all shadow-xl space-y-4"
               >
                 {/* CABEÇALHO DO CRÍTICO */}
@@ -420,15 +570,46 @@ export const ReviewsDiaryView: React.FC<ReviewsDiaryViewProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <p className="text-xs sm:text-sm text-slate-300 leading-relaxed whitespace-pre-line">
-                      {cleanContent}
-                    </p>
+                    <div className="space-y-1.5">
+                      {isTranslating && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-sky-400">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Traduzindo para português...
+                        </span>
+                      )}
+                      <p className="text-xs sm:text-sm text-slate-300 leading-relaxed whitespace-pre-line">
+                        {cleanContent}
+                      </p>
+                    </div>
                   )}
                 </div>
 
                 {/* BARRA DE REAÇÕES DE RESENHA */}
-                <div className="flex items-center justify-between pt-2 border-t border-slate-800/60">
-                  <div className="flex items-center gap-1.5">
+                <div className="flex items-center justify-between pt-2 border-t border-slate-800/60 flex-wrap gap-2">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    {isExternal ? (
+                      <span
+                        title={`Curtidas oficiais do ${review.source === 'mal' ? 'MyAnimeList' : 'AniList'} (somente visualização)`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold bg-slate-950 text-slate-400 border border-slate-800"
+                      >
+                        <Heart className="w-3.5 h-3.5" />
+                        {realLikesCount}
+                      </span>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={likingIds.has(review.id)}
+                        onClick={() => handleToggleRealLike(review)}
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer disabled:opacity-60 ${
+                          isRealLiked
+                            ? 'bg-rose-500/20 text-rose-300 border border-rose-500/40'
+                            : 'bg-slate-950 text-slate-400 hover:text-slate-200 border border-slate-800'
+                        }`}
+                      >
+                        <Heart className={`w-3.5 h-3.5 ${isRealLiked ? 'fill-rose-400 text-rose-400' : ''}`} />
+                        {realLikesCount}
+                      </button>
+                    )}
                     <button
                       onClick={() => handleReaction(review.id, 'agree')}
                       className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold transition-all ${

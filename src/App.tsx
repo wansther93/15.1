@@ -522,7 +522,7 @@ export default function App() {
 
       if (profile) {
         let needsUpdate = false;
-        const updatedData: Partial<UserProfile> = { ...profile, email: user.email || profile.email };
+        const updatedData: Partial<UserProfile> = { ...profile };
 
         if (isDev) {
           if (!profile.isDeveloperAdmin) {
@@ -557,7 +557,6 @@ export default function App() {
       } else if (user.email) {
         const defaultNick = isDev ? 'Lanskyy' : userEmail.split('@')[0];
         const newProfile = await saveUserProfile(user.uid, {
-          email: user.email,
           publicUsername: defaultNick,
           isDeveloperAdmin: isDev,
         });
@@ -578,7 +577,6 @@ export default function App() {
     const isDev = isDeveloperEmail(user.email);
     const updated = await saveUserProfile(user.uid, {
       customAvatarUrl: newUrl,
-      email: user.email || undefined,
       isDeveloperAdmin: Boolean(isDev),
     });
     setCurrentUserProfile(updated);
@@ -594,7 +592,6 @@ export default function App() {
       if (!prev) {
         return {
           userId: user.uid,
-          email: user.email || undefined,
           ...profileData,
         } as UserProfile;
       }
@@ -608,7 +605,6 @@ export default function App() {
       const isDev = isDeveloperEmail(user.email);
       const updated = await saveUserProfile(user.uid, {
         ...profileData,
-        email: user.email || profileData.email,
         isDeveloperAdmin: Boolean(isDev),
       });
       setCurrentUserProfile(updated);

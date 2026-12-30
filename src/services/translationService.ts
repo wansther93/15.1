@@ -94,19 +94,30 @@ export async function translateSynopsisToPT(text: string): Promise<string> {
     console.warn('Google translation fallback triggered:', err);
   }
 
-  // 2. MyMemory Translated API (divisão em blocos de 450 caracteres para garantir tradução completa)
+  // 2. MyMemory Translated API (divisão em blocos de 450 caracteres sem truncar resenhas longas)
   try {
-    const chunks = cleanedText.match(/.{1,450}(\s|$)/g) || [cleanedText];
+    const chunks = cleanedText.match(/[\s\S]{1,450}(?:\s|$)/g) || [cleanedText];
     const translatedChunks: string[] = [];
+    const safeChunks = chunks.slice(0, 12);
 
-    for (const chunk of chunks.slice(0, 3)) {
-      const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk.trim())}&langpair=en|pt-BR`;
+    for (let i = 0; i < safeChunks.length; i++) {
+      const chunk = safeChunks[i].trim();
+      if (!chunk) continue;
+      const url = `https://api.mymemory.translated.net/get?q=${encodeURIComponent(chunk)}&langpair=en|pt-BR`;
       const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
-        if (data?.responseData?.translatedText) {
-          translatedChunks.push(data.responseData.translatedText);
+        const part = data?.responseData?.translatedText;
+        if (typeof part === 'string' && part.trim().length > 0) {
+          translatedChunks.push(part.trim());
+        } else {
+          translatedChunks.push(chunk);
         }
+      } else {
+        translatedChunks.push(chunk);
+      }
+      if (i < safeChunks.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
       }
     }
 

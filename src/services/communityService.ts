@@ -14,6 +14,7 @@ import {
   limit,
   Timestamp,
   deleteDoc,
+  runTransaction,
 } from 'firebase/firestore';
 import { db, auth } from '../lib/firebase';
 import type { Anime } from '../types';
@@ -63,12 +64,113 @@ export interface CompatibilityResult {
 }
 
 const LOCAL_REVIEWS_KEY = 'wanime_community_reviews_cache';
+const REVIEW_TRANSLATIONS_CACHE_KEY = 'wanime_review_translations_v1';
+const MAX_CACHED_TRANSLATIONS = 150;
+const MAX_CONCURRENT_TRANSLATIONS = 2;
+
+let memoryTranslationsCache: Record<string, string> | null = null;
+const inFlightTranslations = new Map<string, Promise<string>>();
+let activeTranslationCount = 0;
+const translationWaitQueue: Array<() => void> = [];
+
+function loadTranslationsCache(): Record<string, string> {
+  if (memoryTranslationsCache) return memoryTranslationsCache;
+  try {
+    const raw = localStorage.getItem(REVIEW_TRANSLATIONS_CACHE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        memoryTranslationsCache = parsed;
+        return memoryTranslationsCache;
+      }
+    }
+  } catch {
+    // Ignora erro de leitura do cache local
+  }
+  memoryTranslationsCache = {};
+  return memoryTranslationsCache;
+}
+
+function saveTranslationToCache(reviewId: string, translatedText: string): void {
+  const cache = loadTranslationsCache();
+  cache[reviewId] = translatedText;
+  const keys = Object.keys(cache);
+  if (keys.length > MAX_CACHED_TRANSLATIONS) {
+    keys.slice(0, keys.length - MAX_CACHED_TRANSLATIONS).forEach((k) => {
+      delete cache[k];
+    });
+  }
+  try {
+    localStorage.setItem(REVIEW_TRANSLATIONS_CACHE_KEY, JSON.stringify(cache));
+  } catch {
+    // Ignora limite de armazenamento
+  }
+}
+
+export function getCachedReviewTranslation(reviewId: string): string | null {
+  if (!reviewId) return null;
+  const cache = loadTranslationsCache();
+  return cache[reviewId] || null;
+}
+
+async function runWithTranslationSlot<T>(task: () => Promise<T>): Promise<T> {
+  if (activeTranslationCount >= MAX_CONCURRENT_TRANSLATIONS) {
+    await new Promise<void>((resolve) => {
+      translationWaitQueue.push(resolve);
+    });
+  }
+  activeTranslationCount++;
+  try {
+    return await task();
+  } finally {
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    activeTranslationCount = Math.max(0, activeTranslationCount - 1);
+    const next = translationWaitQueue.shift();
+    if (next) next();
+  }
+}
 
 /**
- * Salva uma nova review ou atualiza existente
+ * Traduz uma resenha externa sob demanda (apenas cards visíveis), com fila limitada e cache local.
+ */
+export function translateReviewOnDemand(reviewId: string, rawText: string): Promise<string> {
+  const clean = (rawText || '').trim();
+  if (!reviewId || !clean || clean.length <= 5) return Promise.resolve(clean);
+
+  const cached = getCachedReviewTranslation(reviewId);
+  if (cached) return Promise.resolve(cached);
+
+  const existingPromise = inFlightTranslations.get(reviewId);
+  if (existingPromise) return existingPromise;
+
+  const task = runWithTranslationSlot(async () => {
+    try {
+      const translated = await translateSynopsisToPT(clean);
+      const finalResult = translated && translated.trim().length > 0 ? translated.trim() : clean;
+      if (finalResult !== clean) {
+        saveTranslationToCache(reviewId, finalResult);
+      }
+      return finalResult;
+    } catch {
+      return clean;
+    } finally {
+      inFlightTranslations.delete(reviewId);
+    }
+  });
+
+  inFlightTranslations.set(reviewId, task);
+  return task;
+}
+
+/**
+ * Salva uma nova review no Firestore (propaga erro real em caso de falha, sem fingir sucesso)
  */
 export async function submitAnimeReview(reviewData: Omit<CommunityReview, 'id' | 'createdAt'>): Promise<CommunityReview> {
-  const currentUid = auth.currentUser?.uid || reviewData.userId || 'wanime_user';
+  if (!auth.currentUser) {
+    throw new Error('Faça login para publicar uma resenha na comunidade.');
+  }
+
+  const currentUid = auth.currentUser.uid;
   const timestampSuffix = Date.now().toString(36);
   const safeAnimeId = String(reviewData.animeId || 'custom').replace(/[^a-zA-Z0-9_-]/g, '_');
   const reviewId = `review_${currentUid}_${safeAnimeId}_${timestampSuffix}`.replace(/[^a-zA-Z0-9_-]/g, '_');
@@ -77,6 +179,7 @@ export async function submitAnimeReview(reviewData: Omit<CommunityReview, 'id' |
   const newReview: CommunityReview = {
     ...reviewData,
     userId: currentUid,
+    animeId: String(reviewData.animeId),
     id: reviewId,
     createdAt: nowIso,
     likesCount: 0,
@@ -84,70 +187,131 @@ export async function submitAnimeReview(reviewData: Omit<CommunityReview, 'id' |
     source: 'wanime',
   };
 
-  // Salva no Firestore se o usuário estiver autenticado
-  if (db && auth.currentUser) {
-    try {
-      const reviewDocRef = doc(db, 'anime_reviews', reviewId);
-      const firestorePayload: Record<string, any> = {
-        userId: currentUid,
-        userDisplayName: newReview.userDisplayName || 'Otaku',
-        animeId: String(newReview.animeId),
-        animeTitle: newReview.animeTitle,
-        rating: Number(newReview.rating) || 10,
-        content: newReview.content,
-        hasSpoilers: Boolean(newReview.hasSpoilers),
-        likesCount: 0,
-        likedBy: [],
-        source: 'wanime',
-        createdAt: Timestamp.now(),
-      };
-      if (newReview.userNick) firestorePayload.userNick = newReview.userNick;
-      if (newReview.userAvatarUrl) firestorePayload.userAvatarUrl = newReview.userAvatarUrl;
-      if (newReview.animeCoverUrl) firestorePayload.animeCoverUrl = newReview.animeCoverUrl;
-
-      await setDoc(reviewDocRef, firestorePayload, { merge: true });
-    } catch (err) {
-      console.warn('Falha ao salvar review no Firestore, salvando localmente:', err);
-    }
+  if (!db) {
+    throw new Error('Serviço de banco de dados indisponível no momento.');
   }
 
-  // Atualiza cache local
+  const reviewDocRef = doc(db, 'anime_reviews', reviewId);
+  const firestorePayload: Record<string, any> = {
+    userId: currentUid,
+    userDisplayName: newReview.userDisplayName || 'Otaku',
+    animeId: String(newReview.animeId),
+    animeTitle: newReview.animeTitle,
+    rating: Number(newReview.rating) || 10,
+    content: newReview.content,
+    hasSpoilers: Boolean(newReview.hasSpoilers),
+    likesCount: 0,
+    likedBy: [],
+    source: 'wanime',
+    createdAt: Timestamp.now(),
+  };
+  if (newReview.userNick) firestorePayload.userNick = newReview.userNick;
+  if (newReview.userAvatarUrl) firestorePayload.userAvatarUrl = newReview.userAvatarUrl;
+  if (newReview.animeCoverUrl) firestorePayload.animeCoverUrl = newReview.animeCoverUrl;
+
+  try {
+    await setDoc(reviewDocRef, firestorePayload, { merge: true });
+  } catch (err) {
+    console.error('Erro ao salvar review no Firestore:', err);
+    throw new Error('Não foi possível publicar sua resenha agora. Verifique sua conexão e tente novamente.');
+  }
+
+  // Atualiza cache local apenas após confirmação real no Firestore
   try {
     const cached = getLocalReviews();
     const filtered = cached.filter((r) => r.id !== reviewId);
     const updated = [newReview, ...filtered];
     localStorage.setItem(LOCAL_REVIEWS_KEY, JSON.stringify(updated.slice(0, 50)));
   } catch (e) {
-    console.error('Erro ao gravar cache local de reviews:', e);
+    console.warn('Aviso ao gravar cache local de reviews:', e);
   }
 
   return newReview;
 }
 
 /**
- * Exclui uma review comunitária do usuário
+ * Exclui uma review comunitária do Firestore (propaga erro real se falhar)
  */
 export async function deleteCommunityReview(reviewId: string, _userId?: string): Promise<boolean> {
-  // Remove do Firestore
-  if (db && auth.currentUser) {
-    try {
-      const reviewDocRef = doc(db, 'anime_reviews', reviewId);
-      await deleteDoc(reviewDocRef);
-    } catch (err) {
-      console.warn('Falha ao excluir review do Firestore:', err);
-    }
+  if (!auth.currentUser) {
+    throw new Error('Faça login para excluir sua resenha.');
+  }
+  if (!db) {
+    throw new Error('Serviço de banco de dados indisponível no momento.');
   }
 
-  // Remove do cache local
+  try {
+    const reviewDocRef = doc(db, 'anime_reviews', reviewId);
+    await deleteDoc(reviewDocRef);
+  } catch (err) {
+    console.error('Erro ao excluir review do Firestore:', err);
+    throw new Error('Não foi possível excluir a resenha agora. Verifique sua conexão e tente novamente.');
+  }
+
   try {
     const cached = getLocalReviews();
     const filtered = cached.filter((r) => r.id !== reviewId);
     localStorage.setItem(LOCAL_REVIEWS_KEY, JSON.stringify(filtered));
   } catch (e) {
-    console.error('Erro ao atualizar cache local após exclusão:', e);
+    console.warn('Aviso ao atualizar cache local após exclusão:', e);
   }
 
   return true;
+}
+
+/**
+ * Alterna curtida real no Firestore para resenhas criadas dentro do WAnimeList
+ */
+export async function toggleReviewLike(
+  reviewId: string
+): Promise<{ liked: boolean; likesCount: number; likedBy: string[] }> {
+  if (!auth.currentUser) {
+    throw new Error('Faça login para curtir resenhas da comunidade.');
+  }
+  if (reviewId.startsWith('anilist_') || reviewId.startsWith('mal_')) {
+    throw new Error('Curtidas globais estão disponíveis apenas para resenhas publicadas no WAnimeList.');
+  }
+  if (!db) {
+    throw new Error('Serviço de banco de dados indisponível no momento.');
+  }
+
+  const uid = auth.currentUser.uid;
+  const reviewDocRef = doc(db, 'anime_reviews', reviewId);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(reviewDocRef);
+      if (!snap.exists()) {
+        throw new Error('Esta resenha não está mais disponível.');
+      }
+
+      const data = snap.data();
+      const currentLikedBy = Array.isArray(data.likedBy)
+        ? data.likedBy.filter((id): id is string => typeof id === 'string' && id.length > 0)
+        : [];
+      const alreadyLiked = currentLikedBy.includes(uid);
+      const nextLikedBy = alreadyLiked
+        ? currentLikedBy.filter((id) => id !== uid)
+        : [...currentLikedBy, uid];
+      const nextLikesCount = nextLikedBy.length;
+
+      tx.update(reviewDocRef, {
+        likedBy: nextLikedBy,
+        likesCount: nextLikesCount,
+      });
+
+      return {
+        liked: !alreadyLiked,
+        likesCount: nextLikesCount,
+        likedBy: nextLikedBy,
+      };
+    });
+  } catch (err: any) {
+    console.error('Erro ao atualizar curtida no Firestore:', err);
+    throw new Error(err?.message?.includes('resenha não está mais disponível')
+      ? err.message
+      : 'Não foi possível registrar sua curtida agora. Tente novamente.');
+  }
 }
 
 // Cache em memória para resenhas públicas do AniList e MyAnimeList (apenas memória temporária, NUNCA gravado no Firestore)
@@ -234,60 +398,47 @@ export async function fetchAniListRecentReviews(forceRefresh = false): Promise<C
       if (animeOnlyList.length >= 15) break;
     }
 
-    const mapped: CommunityReview[] = await Promise.all(
-      animeOnlyList.map(async (item: any) => {
-        // Prioriza a resenha completa (body) e usa summary apenas se body não existir
-        let rawText = item.body || item.summary || '';
-        rawText = rawText
-          .replace(/<[^>]*>?/gm, '')
-          .replace(/\[spoiler\][\s\S]*?\[\/spoiler\]/gi, '')
-          .trim();
+    // Retorna imediatamente sem disparar 15 traduções em paralelo; cards visíveis traduzem aos poucos
+    const mapped: CommunityReview[] = animeOnlyList.map((item: any) => {
+      let rawText = item.body || item.summary || '';
+      rawText = rawText
+        .replace(/<[^>]*>?/gm, '')
+        .replace(/\[spoiler\][\s\S]*?\[\/spoiler\]/gi, '')
+        .trim();
 
-        // Tradução automática integral para Português (pt-BR)
-        let translatedText = rawText;
-        if (rawText && rawText.length > 5) {
-          try {
-            const pt = await translateSynopsisToPT(rawText);
-            if (pt && pt.trim().length > 0) {
-              translatedText = pt.trim();
-            }
-          } catch {
-            // fallback gracefully
-          }
-        }
+      const reviewId = `anilist_${item.id}`;
+      const cachedPt = getCachedReviewTranslation(reviewId);
+      const rawScore = typeof item.score === 'number' ? item.score : 80;
+      const rating = Math.min(10, Math.max(1, Math.round((rawScore / 10) * 10) / 10));
 
-        const rawScore = typeof item.score === 'number' ? item.score : 80;
-        const rating = Math.min(10, Math.max(1, Math.round((rawScore / 10) * 10) / 10));
+      const title =
+        item.media?.title?.romaji ||
+        item.media?.title?.english ||
+        item.media?.title?.native ||
+        'Anime';
 
-        const title =
-          item.media?.title?.romaji ||
-          item.media?.title?.english ||
-          item.media?.title?.native ||
-          'Anime';
+      const officialAniListLikes = typeof item.rating === 'number'
+        ? Math.max(0, item.rating)
+        : (typeof item.ratingAmount === 'number' ? Math.max(0, item.ratingAmount) : 0);
 
-        const officialAniListLikes = typeof item.rating === 'number'
-          ? Math.max(0, item.rating)
-          : (typeof item.ratingAmount === 'number' ? Math.max(0, item.ratingAmount) : 0);
-
-        return {
-          id: `anilist_${item.id}`,
-          userId: `anilist_user_${item.user?.id || 'anon'}`,
-          userDisplayName: item.user?.name || 'AniList Member',
-          userNick: item.user?.name ? `@${item.user.name}` : undefined,
-          userAvatarUrl: item.user?.avatar?.large || item.user?.avatar?.medium || '',
-          animeId: String(item.media?.id || ''),
-          animeTitle: title,
-          animeCoverUrl: item.media?.coverImage?.large || item.media?.coverImage?.medium || '',
-          rating,
-          content: translatedText || 'Resenha compartilhada na comunidade global.',
-          hasSpoilers: false,
-          createdAt: item.createdAt ? new Date(item.createdAt * 1000).toISOString() : new Date().toISOString(),
-          likesCount: officialAniListLikes,
-          likedBy: [],
-          source: 'anilist' as const,
-        };
-      })
-    );
+      return {
+        id: reviewId,
+        userId: `anilist_user_${item.user?.id || 'anon'}`,
+        userDisplayName: item.user?.name || 'AniList Member',
+        userNick: item.user?.name ? `@${item.user.name}` : undefined,
+        userAvatarUrl: item.user?.avatar?.large || item.user?.avatar?.medium || '',
+        animeId: String(item.media?.id || ''),
+        animeTitle: title,
+        animeCoverUrl: item.media?.coverImage?.large || item.media?.coverImage?.medium || '',
+        rating,
+        content: cachedPt || rawText || 'Resenha compartilhada na comunidade global.',
+        hasSpoilers: false,
+        createdAt: item.createdAt ? new Date(item.createdAt * 1000).toISOString() : new Date().toISOString(),
+        likesCount: officialAniListLikes,
+        likedBy: [],
+        source: 'anilist' as const,
+      };
+    });
 
     if (mapped.length > 0) {
       cachedAniListReviews = mapped;
@@ -339,45 +490,36 @@ export async function fetchMyAnimeListRecentReviews(forceRefresh = false): Promi
       if (diverseMalList.length >= 10) break;
     }
 
-    const mapped: CommunityReview[] = await Promise.all(
-      diverseMalList.map(async (item: any) => {
-        let rawText = item.review || '';
-        rawText = rawText.replace(/<[^>]*>?/gm, '').trim();
+    // Retorna imediatamente sem disparar 10 traduções em paralelo; cards visíveis traduzem aos poucos
+    const mapped: CommunityReview[] = diverseMalList.map((item: any) => {
+      let rawText = item.review || '';
+      rawText = rawText.replace(/<[^>]*>?/gm, '').trim();
 
-        let translatedText = rawText;
-        if (rawText && rawText.length > 5) {
-          try {
-            const pt = await translateSynopsisToPT(rawText);
-            if (pt && pt.trim().length > 0) {
-              translatedText = pt.trim();
-            }
-          } catch {}
-        }
+      const reviewId = `mal_${item.mal_id || 'item'}`;
+      const cachedPt = getCachedReviewTranslation(reviewId);
+      const score = typeof item.score === 'number' ? item.score : 8;
+      const entry = item.entry || {};
+      const title = entry.title || 'Anime';
+      const coverUrl = entry.images?.jpg?.large_image_url || entry.images?.jpg?.image_url || '';
 
-        const score = typeof item.score === 'number' ? item.score : 8;
-        const entry = item.entry || {};
-        const title = entry.title || 'Anime';
-        const coverUrl = entry.images?.jpg?.large_image_url || entry.images?.jpg?.image_url || '';
-
-        return {
-          id: `mal_${item.mal_id || Math.random().toString(36).substring(2, 9)}`,
-          userId: `mal_user_${item.user?.username || 'anon'}`,
-          userDisplayName: item.user?.username || 'MAL Reviewer',
-          userNick: item.user?.username ? `@${item.user.username}` : undefined,
-          userAvatarUrl: item.user?.images?.jpg?.image_url || '',
-          animeId: String(entry.mal_id || ''),
-          animeTitle: title,
-          animeCoverUrl: coverUrl,
-          rating: Math.min(10, Math.max(1, score)),
-          content: translatedText || 'Resenha compartilhada no MyAnimeList.',
-          hasSpoilers: Boolean(item.is_spoiler),
-          createdAt: item.date ? new Date(item.date).toISOString() : new Date().toISOString(),
-          likesCount: item.reactions?.overall || 0,
-          likedBy: [],
-          source: 'mal' as const,
-        };
-      })
-    );
+      return {
+        id: reviewId,
+        userId: `mal_user_${item.user?.username || 'anon'}`,
+        userDisplayName: item.user?.username || 'MAL Reviewer',
+        userNick: item.user?.username ? `@${item.user.username}` : undefined,
+        userAvatarUrl: item.user?.images?.jpg?.image_url || '',
+        animeId: String(entry.mal_id || ''),
+        animeTitle: title,
+        animeCoverUrl: coverUrl,
+        rating: Math.min(10, Math.max(1, score)),
+        content: cachedPt || rawText || 'Resenha compartilhada no MyAnimeList.',
+        hasSpoilers: Boolean(item.is_spoiler),
+        createdAt: item.date ? new Date(item.date).toISOString() : new Date().toISOString(),
+        likesCount: item.reactions?.overall || 0,
+        likedBy: [],
+        source: 'mal' as const,
+      };
+    });
 
     if (mapped.length > 0) {
       cachedMalReviews = mapped;
@@ -410,8 +552,8 @@ export async function getRecentReviews(animeId?: string | number, forceRefresh =
       const reviewsCol = collection(db, 'anime_reviews');
       let q = query(reviewsCol, orderBy('createdAt', 'desc'), limit(50));
 
-      if (animeId) {
-        q = query(reviewsCol, where('animeId', '==', animeId), limit(30));
+      if (animeId !== undefined && animeId !== null && String(animeId).trim() !== '') {
+        q = query(reviewsCol, where('animeId', '==', String(animeId)), limit(30));
       }
 
       const snapshot = await getDocs(q);

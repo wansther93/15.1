@@ -130,7 +130,7 @@ export const WriteReviewModal: React.FC<WriteReviewModalProps> = ({
       }, 500);
     } catch (err: any) {
       console.error('Erro ao postar resenha:', err);
-      setErrorMessage('Não foi possível publicar no momento. Tente novamente em instantes.');
+      setErrorMessage(err?.message || 'Não foi possível publicar no momento. Tente novamente em instantes.');
       setIsSubmitting(false);
     }
   };

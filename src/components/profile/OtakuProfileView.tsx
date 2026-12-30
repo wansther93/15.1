@@ -68,6 +68,9 @@ import {
   type CommunityReview,
   deleteCommunityReview,
   getRecentReviews,
+  toggleReviewLike,
+  translateReviewOnDemand,
+  getCachedReviewTranslation,
 } from '../../services/communityService';
 import { auth } from '../../lib/firebase';
 import { copyToClipboard } from '../../lib/clipboard';
@@ -164,9 +167,17 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
   const [expandedReviews, setExpandedReviews] = useState<Record<string, boolean>>({});
   const [likedReviews, setLikedReviews] = useState<Record<string, boolean>>({});
   const [reviewLikesCount, setReviewLikesCount] = useState<Record<string, number>>({});
+  const [likingReviewIds, setLikingReviewIds] = useState<Set<string>>(new Set());
+  const [feedError, setFeedError] = useState<string | null>(null);
+  const [deleteReviewError, setDeleteReviewError] = useState<string | null>(null);
+  const [translatedContents, setTranslatedContents] = useState<Record<string, string>>({});
+  const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({});
+  const reviewCardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
   useEffect(() => {
     setCurrentReviews(reviews);
+    setLikedReviews({});
+    setReviewLikesCount({});
   }, [reviews]);
 
   const effectiveUserId = auth.currentUser?.uid || currentUserId || profile?.userId;
@@ -218,6 +229,7 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
 
   const handleConfirmDeleteReview = async () => {
     if (!reviewToDelete) return;
+    setDeleteReviewError(null);
     setIsDeletingReview(true);
     try {
       await deleteCommunityReview(reviewToDelete.id);
@@ -226,20 +238,25 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
         onReviewDeleted(reviewToDelete.id);
       }
       setReviewToDelete(null);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Erro ao excluir resenha:', err);
+      setDeleteReviewError(err?.message || 'Não foi possível excluir a resenha agora.');
     } finally {
       setIsDeletingReview(false);
     }
   };
 
   const handleRefreshFeed = async () => {
+    setFeedError(null);
     setIsRefreshingFeed(true);
     try {
       const fresh = await getRecentReviews(undefined, true);
       setCurrentReviews(fresh);
-    } catch (err) {
+      setLikedReviews({});
+      setReviewLikesCount({});
+    } catch (err: any) {
       console.warn('Erro ao atualizar feed:', err);
+      setFeedError('Não foi possível atualizar as resenhas agora. Tente novamente.');
     } finally {
       setIsRefreshingFeed(false);
     }
@@ -271,16 +288,122 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
     setExpandedReviews((prev) => ({ ...prev, [reviewId]: !prev[reviewId] }));
   };
 
-  const handleToggleLike = (reviewId: string, initialLikes = 0) => {
-    setLikedReviews((prev) => {
-      const currentlyLiked = Boolean(prev[reviewId]);
-      const currentCount = reviewLikesCount[reviewId] ?? initialLikes;
-      setReviewLikesCount((cnt) => ({
-        ...cnt,
-        [reviewId]: currentlyLiked ? Math.max(0, currentCount - 1) : currentCount + 1,
-      }));
-      return { ...prev, [reviewId]: !currentlyLiked };
+  // Dispara tradução sob demanda apenas para resenhas externas (AniList/MAL) que ficam visíveis
+  const requestReviewTranslation = useCallback((rev: CommunityReview) => {
+    if (rev.source !== 'anilist' && rev.source !== 'mal') return;
+    if (translatedContents[rev.id] || translatingIds[rev.id]) return;
+
+    const cached = getCachedReviewTranslation(rev.id);
+    if (cached) {
+      setTranslatedContents((prev) => (prev[rev.id] ? prev : { ...prev, [rev.id]: cached }));
+      return;
+    }
+
+    setTranslatingIds((prev) => ({ ...prev, [rev.id]: true }));
+    translateReviewOnDemand(rev.id, rev.content)
+      .then((pt) => {
+        setTranslatedContents((prev) => ({ ...prev, [rev.id]: pt }));
+      })
+      .finally(() => {
+        setTranslatingIds((prev) => {
+          const next = { ...prev };
+          delete next[rev.id];
+          return next;
+        });
+      });
+  }, [translatedContents, translatingIds]);
+
+  useEffect(() => {
+    if (activeMainTab !== 'feed') return;
+    const externalReviews = displayedFeedReviews.filter(
+      (r) => r.source === 'anilist' || r.source === 'mal'
+    );
+    if (externalReviews.length === 0) return;
+
+    if (typeof IntersectionObserver === 'undefined') {
+      externalReviews.slice(0, 3).forEach(requestReviewTranslation);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        entries.forEach((entry) => {
+          if (!entry.isIntersecting) return;
+          const id = (entry.target as HTMLElement).dataset.reviewId;
+          const targetRev = externalReviews.find((r) => r.id === id);
+          if (targetRev) {
+            requestReviewTranslation(targetRev);
+            observer.unobserve(entry.target);
+          }
+        });
+      },
+      { rootMargin: '120px' }
+    );
+
+    externalReviews.forEach((rev) => {
+      const el = reviewCardRefs.current[rev.id];
+      if (el && !translatedContents[rev.id]) {
+        observer.observe(el);
+      }
     });
+
+    return () => observer.disconnect();
+  }, [activeMainTab, displayedFeedReviews, requestReviewTranslation, translatedContents]);
+
+  useEffect(() => {
+    if (selectedFullReview && (selectedFullReview.source === 'anilist' || selectedFullReview.source === 'mal')) {
+      requestReviewTranslation(selectedFullReview);
+    }
+  }, [selectedFullReview, requestReviewTranslation]);
+
+  const handleToggleLike = async (rev: CommunityReview) => {
+    if (rev.source === 'anilist' || rev.source === 'mal') return;
+    if (!auth.currentUser) {
+      setFeedError('Faça login para curtir resenhas da comunidade.');
+      return;
+    }
+    if (likingReviewIds.has(rev.id)) return;
+
+    const uid = auth.currentUser.uid;
+    const prevLiked = likedReviews[rev.id] !== undefined
+      ? likedReviews[rev.id]
+      : Boolean(rev.likedBy?.includes(uid));
+    const prevCount = reviewLikesCount[rev.id] ?? (rev.likesCount || 0);
+    const nextLiked = !prevLiked;
+    const nextCount = prevLiked ? Math.max(0, prevCount - 1) : prevCount + 1;
+
+    setFeedError(null);
+    setLikingReviewIds((prev) => new Set(prev).add(rev.id));
+    setLikedReviews((prev) => ({ ...prev, [rev.id]: nextLiked }));
+    setReviewLikesCount((prev) => ({ ...prev, [rev.id]: nextCount }));
+
+    try {
+      const res = await toggleReviewLike(rev.id);
+      setLikedReviews((prev) => ({ ...prev, [rev.id]: res.liked }));
+      setReviewLikesCount((prev) => ({ ...prev, [rev.id]: res.likesCount }));
+      setCurrentReviews((prev) =>
+        prev.map((item) =>
+          item.id === rev.id
+            ? { ...item, likesCount: res.likesCount, likedBy: res.likedBy }
+            : item
+        )
+      );
+      setSelectedFullReview((prev) =>
+        prev && prev.id === rev.id
+          ? { ...prev, likesCount: res.likesCount, likedBy: res.likedBy }
+          : prev
+      );
+    } catch (err: any) {
+      setLikedReviews((prev) => ({ ...prev, [rev.id]: prevLiked }));
+      setReviewLikesCount((prev) => ({ ...prev, [rev.id]: prevCount }));
+      setFeedError(err?.message || 'Não foi possível atualizar sua curtida agora.');
+    } finally {
+      setLikingReviewIds((prev) => {
+        const next = new Set(prev);
+        next.delete(rev.id);
+        return next;
+      });
+    }
   };
 
   // Pré-carrega metadados silenciosamente em segundo plano a partir das APIs
@@ -418,10 +541,12 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
     }
   }, [isVisiting, visitedProfile?.userId]);
 
-  // Verificação de Desenvolvedor / Admin restrita estritamente à conta oficial
+  // Verificação de Desenvolvedor / Admin via flag protegida do perfil ou sessão autenticada do titular
   const isDevAdmin = useMemo(() => {
-    return isDeveloperEmail(currentDisplayedProfile?.email);
-  }, [currentDisplayedProfile]);
+    if (currentDisplayedProfile?.isDeveloperAdmin) return true;
+    if (effectiveIsOwner && isDeveloperEmail(auth.currentUser?.email)) return true;
+    return false;
+  }, [currentDisplayedProfile?.isDeveloperAdmin, effectiveIsOwner]);
 
   // Abertura unificada do modal de edição
   const handleOpenEdit = () => {
@@ -665,8 +790,9 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
 
   // 3. Conquistas & Insígnias (Estritamente 5 slots, SEM preenchimento automático)
   const { allAchievements, slotBadges } = useMemo(() => {
-    const effectiveEmail = currentDisplayedProfile?.email || profile?.email;
-    const result = calculateUserAchievements(currentDisplayedAnimes, effectiveEmail);
+    const ownerEmail = effectiveIsOwner ? auth.currentUser?.email : null;
+    const isTargetAdmin = Boolean(currentDisplayedProfile?.isDeveloperAdmin);
+    const result = calculateUserAchievements(currentDisplayedAnimes, ownerEmail, isTargetAdmin);
     const calculated = result.achievements;
     const featured = currentDisplayedProfile?.featuredBadges || [];
 
@@ -1393,6 +1519,22 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
             </div>
           </div>
 
+          {feedError && (
+            <div className="p-3 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                <span>{feedError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setFeedError(null)}
+                className="text-rose-300 hover:text-white p-0.5 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Listagem de Resenhas - Estilo Compacto e Fluido */}
           {displayedFeedReviews.length === 0 ? (
             feedMode === 'mine' ? (
@@ -1434,9 +1576,17 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
                 const isMine = checkIsMyReview(rev);
                 const hasSpoiler = rev.hasSpoilers;
                 const isSpoilerRevealed = Boolean(revealedSpoilers[rev.id]);
-                const isLiked = Boolean(likedReviews[rev.id]);
+                const isExternal = rev.source === 'anilist' || rev.source === 'mal';
+                const currentUid = auth.currentUser?.uid;
+                const isLiked = !isExternal && (
+                  likedReviews[rev.id] !== undefined
+                    ? likedReviews[rev.id]
+                    : Boolean(currentUid && rev.likedBy?.includes(currentUid))
+                );
                 const currentLikes = reviewLikesCount[rev.id] ?? (rev.likesCount || 0);
-                const hasMoreContent = rev.content.length > 120;
+                const displayContent = (isExternal && translatedContents[rev.id]) ? translatedContents[rev.id] : rev.content;
+                const isTranslating = Boolean(isExternal && translatingIds[rev.id]);
+                const hasMoreContent = displayContent.length > 120;
 
                 // Procura anime na coleção do usuário caso queira abrir detalhes
                 const matchedAnime = animes.find(
@@ -1448,6 +1598,10 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
                 return (
                   <div
                     key={rev.id}
+                    data-review-id={rev.id}
+                    ref={(el) => {
+                      reviewCardRefs.current[rev.id] = el;
+                    }}
                     className="p-3 sm:p-3.5 rounded-2xl bg-[#0c0e15] border border-white/10 hover:border-white/20 transition-all shadow-md space-y-2.5"
                   >
                     {/* Linha 1: Autor, Origem, Data, Nota e Exclusão */}
@@ -1613,8 +1767,13 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
                           </div>
                         ) : (
                           <div>
+                            {isTranslating && (
+                              <span className="inline-block text-[10px] font-semibold text-sky-400 mb-0.5">
+                                Traduzindo...
+                              </span>
+                            )}
                             <p className="text-xs text-slate-300 leading-snug line-clamp-3">
-                              {rev.content.slice(0, 120)}
+                              {displayContent.slice(0, 120)}
                               {hasMoreContent ? '...' : ''}
                             </p>
                             {hasMoreContent && (
@@ -1627,20 +1786,31 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
                       </div>
                     </div>
 
-                    {/* Linha 3: Rodapé com Ação de Curtir (Sem botão de compartilhar) */}
+                    {/* Linha 3: Rodapé com Ação de Curtir real (WAnime) ou contagem oficial (AniList/MAL) */}
                     <div className="flex items-center justify-between pt-0.5">
-                      <button
-                        type="button"
-                        onClick={() => handleToggleLike(rev.id, rev.likesCount || 0)}
-                        className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer select-none ${
-                          isLiked
-                            ? 'bg-rose-500/20 border border-rose-500/40 text-rose-300'
-                            : 'bg-white/[0.03] hover:bg-white/[0.08] border border-white/5 text-slate-400 hover:text-white'
-                        }`}
-                      >
-                        <Heart className={`w-3 h-3 ${isLiked ? 'fill-rose-400 text-rose-400' : ''}`} />
-                        <span>{currentLikes}</span>
-                      </button>
+                      {isExternal ? (
+                        <span
+                          title={`Curtidas oficiais do ${rev.source === 'mal' ? 'MyAnimeList' : 'AniList'} (somente visualização)`}
+                          className="flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-white/[0.03] border border-white/5 text-slate-400"
+                        >
+                          <Heart className="w-3 h-3" />
+                          <span>{currentLikes}</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={likingReviewIds.has(rev.id)}
+                          onClick={() => handleToggleLike(rev)}
+                          className={`flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold transition-all cursor-pointer select-none disabled:opacity-60 ${
+                            isLiked
+                              ? 'bg-rose-500/20 border border-rose-500/40 text-rose-300'
+                              : 'bg-white/[0.03] hover:bg-white/[0.08] border border-white/5 text-slate-400 hover:text-white'
+                          }`}
+                        >
+                          <Heart className={`w-3 h-3 ${isLiked ? 'fill-rose-400 text-rose-400' : ''}`} />
+                          <span>{currentLikes}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
                 );
@@ -2358,11 +2528,21 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
                   <strong className="text-white font-bold">{reviewToDelete.animeTitle}</strong>?
                 </p>
 
+                {deleteReviewError && (
+                  <div className="p-2.5 rounded-xl bg-rose-500/15 border border-rose-500/30 text-rose-300 text-xs font-semibold flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                    <span>{deleteReviewError}</span>
+                  </div>
+                )}
+
                 <div className="flex items-center justify-end gap-2.5 pt-2">
                   <button
                     type="button"
                     disabled={isDeletingReview}
-                    onClick={() => setReviewToDelete(null)}
+                    onClick={() => {
+                      setDeleteReviewError(null);
+                      setReviewToDelete(null);
+                    }}
                     className="px-4 py-2 rounded-xl text-xs font-bold text-slate-400 hover:text-white transition-colors cursor-pointer"
                   >
                     Cancelar
@@ -2466,26 +2646,53 @@ export const OtakuProfileView: React.FC<OtakuProfileViewProps> = ({
                       </button>
                     </div>
                   ) : (
-                    <div className="break-words [overflow-wrap:anywhere] [word-break:break-word] whitespace-pre-wrap leading-relaxed text-xs sm:text-sm text-slate-200 w-full max-w-full overflow-hidden">
-                      {selectedFullReview.content}
+                    <div className="space-y-2">
+                      {(selectedFullReview.source === 'anilist' || selectedFullReview.source === 'mal') && translatingIds[selectedFullReview.id] && (
+                        <span className="inline-block text-[11px] font-semibold text-sky-400">
+                          Traduzindo resenha completa...
+                        </span>
+                      )}
+                      <div className="break-words [overflow-wrap:anywhere] [word-break:break-word] whitespace-pre-wrap leading-relaxed text-xs sm:text-sm text-slate-200 w-full max-w-full overflow-hidden">
+                        {((selectedFullReview.source === 'anilist' || selectedFullReview.source === 'mal') && translatedContents[selectedFullReview.id])
+                          ? translatedContents[selectedFullReview.id]
+                          : selectedFullReview.content}
+                      </div>
                     </div>
                   )}
                 </div>
 
                 {/* Footer do Modal */}
                 <div className="p-3 border-t border-white/10 flex items-center justify-between bg-black/40">
-                  <button
-                    type="button"
-                    onClick={() => handleToggleLike(selectedFullReview.id, selectedFullReview.likesCount || 0)}
-                    className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
-                      likedReviews[selectedFullReview.id]
-                        ? 'bg-rose-500/20 border border-rose-500/40 text-rose-300'
-                        : 'bg-white/[0.04] hover:bg-white/10 text-slate-300'
-                    }`}
-                  >
-                    <Heart className={`w-3.5 h-3.5 ${likedReviews[selectedFullReview.id] ? 'fill-rose-400 text-rose-400' : ''}`} />
-                    <span>{reviewLikesCount[selectedFullReview.id] ?? (selectedFullReview.likesCount || 0)}</span>
-                  </button>
+                  {selectedFullReview.source === 'anilist' || selectedFullReview.source === 'mal' ? (
+                    <span className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white/[0.04] text-slate-400">
+                      <Heart className="w-3.5 h-3.5" />
+                      <span>{reviewLikesCount[selectedFullReview.id] ?? (selectedFullReview.likesCount || 0)}</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={likingReviewIds.has(selectedFullReview.id)}
+                      onClick={() => handleToggleLike(selectedFullReview)}
+                      className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer disabled:opacity-60 ${
+                        (likedReviews[selectedFullReview.id] !== undefined
+                          ? likedReviews[selectedFullReview.id]
+                          : Boolean(auth.currentUser?.uid && selectedFullReview.likedBy?.includes(auth.currentUser.uid)))
+                          ? 'bg-rose-500/20 border border-rose-500/40 text-rose-300'
+                          : 'bg-white/[0.04] hover:bg-white/10 text-slate-300'
+                      }`}
+                    >
+                      <Heart
+                        className={`w-3.5 h-3.5 ${
+                          (likedReviews[selectedFullReview.id] !== undefined
+                            ? likedReviews[selectedFullReview.id]
+                            : Boolean(auth.currentUser?.uid && selectedFullReview.likedBy?.includes(auth.currentUser.uid)))
+                            ? 'fill-rose-400 text-rose-400'
+                            : ''
+                        }`}
+                      />
+                      <span>{reviewLikesCount[selectedFullReview.id] ?? (selectedFullReview.likesCount || 0)}</span>
+                    </button>
+                  )}
 
                   <button
                     type="button"

@@ -22,7 +22,6 @@ import {
 import { toPng, toBlob } from 'html-to-image';
 import type { Anime } from '../types';
 import type { UserProfile } from '../services/profileService';
-import { isDeveloperEmail } from '../services/profileService';
 import { calculateUserAchievements } from '../services/achievementService';
 import { getAnimeWatchMetrics } from '../services/mediaMetricsService';
 import { BADGE_IMAGE_MAP, getBadgeImageUrl } from '../assets/achievementAssets';
@@ -98,10 +97,10 @@ export const SocialCardGeneratorModal: React.FC<SocialCardGeneratorModalProps> =
   const [safeCoverMap, setSafeCoverMap] = useState<Record<string, string>>({});
   const [isPreloading, setIsPreloading] = useState(true);
 
-  // Verificação de privilégios de Admin
+  // Verificação de privilégios de Admin via flag protegida do perfil
   const isDevAdmin = useMemo(() => {
-    return isDeveloperEmail(userProfile?.email);
-  }, [userProfile?.email]);
+    return Boolean(userProfile?.isDeveloperAdmin);
+  }, [userProfile?.isDeveloperAdmin]);
 
   // Estatísticas completas da jornada
   const stats = useMemo(() => {
